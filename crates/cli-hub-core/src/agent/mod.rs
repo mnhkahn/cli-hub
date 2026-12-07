@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod app_server;
 pub mod backend;
+pub mod opencode;
 pub mod rpc;
 
 use crate::config::{AgentConfig, AgentProtocol, HubConfig, expand_path, is_executable_available};
@@ -15,6 +16,7 @@ pub use backend::{
     QuestionRequest, SessionCreated, SessionOptions,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use opencode::OpenCodeBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -73,6 +75,7 @@ impl AgentHub {
         let mut protocols: HashMap<AgentProtocol, Arc<dyn AgentBackend>> = HashMap::new();
         protocols.insert(AgentProtocol::Acp, Arc::new(AcpBackend::new()));
         protocols.insert(AgentProtocol::AppServer, Arc::new(AppServerBackend::new()));
+        protocols.insert(AgentProtocol::Http, Arc::new(OpenCodeBackend::new()));
         Self {
             cfg,
             protocol_backends: Arc::new(RwLock::new(protocols)),
@@ -272,6 +275,12 @@ impl AgentHub {
         Ok(())
     }
 
+    /// Verify that a session is live or can be resumed on its configured Agent backend.
+    pub async fn ensure_session(&self, session_id: &str) -> Result<()> {
+        self.ensure_live_session(session_id).await?;
+        Ok(())
+    }
+
     /// Inspect persisted metadata for a session, if present.
     pub fn session_metadata(&self, session_id: &str) -> Result<Option<PersistedSession>> {
         self.load_session_record(session_id)
@@ -380,7 +389,7 @@ impl AgentHub {
     }
 }
 
-fn encode_session_id(agent_id: &str, raw_id: &str) -> String {
+pub fn encode_session_id(agent_id: &str, raw_id: &str) -> String {
     format!(
         "hub_{}_{}",
         URL_SAFE_NO_PAD.encode(agent_id),
@@ -388,7 +397,7 @@ fn encode_session_id(agent_id: &str, raw_id: &str) -> String {
     )
 }
 
-fn decode_session_id(session_id: &str) -> Result<(String, String)> {
+pub fn decode_session_id(session_id: &str) -> Result<(String, String)> {
     let rest = session_id
         .strip_prefix("hub_")
         .context("invalid cli-hub session ID format")?;

@@ -96,3 +96,13 @@ args = ["app-server", "--listen", "stdio://"]
 init_timeout_secs = 30
 auto_approve_permissions = true
 inject_skills = ["*"]
+
+[agents.opencode]
+name = "OpenCode V2"
+protocol = "http"
+endpoint = "http://127.0.0.1:4096"
+username = "opencode"
+password_env = "OPENCODE_SERVER_PASSWORD"
+agent_name = "build"
+skills_target = "~/.config/opencode/skills"
+inject_skills = ["*"]

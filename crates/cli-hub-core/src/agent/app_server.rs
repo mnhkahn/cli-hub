@@ -3,8 +3,9 @@
 use crate::{
     agent::{
         backend::{
-            AgentBackend, BoxFuture, InteractionHandler, ModelInfo, ProgressObserver,
-            PromptRequest, QuestionRequest, SessionCreated, SessionOptions,
+            AgentBackend, BoxFuture, InteractionHandler, ModelInfo, PermissionDecision,
+            PermissionRequest, ProgressObserver, PromptRequest, QuestionRequest, SessionCreated,
+            SessionOptions,
         },
         rpc::{DISCONNECTED_METHOD, Rpc},
     },
@@ -104,6 +105,21 @@ impl AppServerBackend {
         })?;
 
         rpc.notify("initialized", json!({})).await?;
+
+        if agent_cfg.auth_method.as_deref() == Some("trae") {
+            let account = rpc
+                .request(
+                    "account/read",
+                    json!({ "refreshToken": false }),
+                    CONTROL_TIMEOUT,
+                )
+                .await?;
+            ensure!(
+                account["account"]["type"] == "trae",
+                "Agent '{agent_id}' is not logged in with a native TRAE account"
+            );
+        }
+
         Ok(rpc)
     }
 }
@@ -119,17 +135,17 @@ impl AgentBackend for AppServerBackend {
     ) -> BoxFuture<'a, Result<SessionCreated>> {
         Box::pin(async move {
             let rpc = self.launch(agent_id, agent_cfg, cwd).await?;
+            let mut params = json!({
+                "cwd": cwd,
+                "approvalPolicy": if agent_cfg.auto_approve_permissions { "never" } else { "on-request" },
+                "sandbox": "danger-full-access",
+                "config": mcp_config_for_app_server(&opts.mcp_servers),
+            });
+            if let Some(provider) = &agent_cfg.auth_method {
+                params["modelProvider"] = json!(provider);
+            }
             let started = rpc
-                .request(
-                    "thread/start",
-                    json!({
-                        "cwd": cwd,
-                        "approvalPolicy": if agent_cfg.auto_approve_permissions { "never" } else { "on-request" },
-                        "sandbox": "danger-full-access",
-                        "config": mcp_config_for_app_server(&opts.mcp_servers),
-                    }),
-                    CONTROL_TIMEOUT,
-                )
+                .request("thread/start", params, CONTROL_TIMEOUT)
                 .await
                 .with_context(|| format!("Agent '{agent_id}' failed to start thread"))?;
 
@@ -164,21 +180,21 @@ impl AgentBackend for AppServerBackend {
     ) -> BoxFuture<'a, Result<SessionCreated>> {
         Box::pin(async move {
             let rpc = self.launch(agent_id, agent_cfg, cwd).await?;
-            rpc.request(
-                "thread/resume",
-                json!({
-                    "threadId": raw_session_id,
-                    "cwd": cwd,
-                    "approvalPolicy": if agent_cfg.auto_approve_permissions { "never" } else { "on-request" },
-                    "sandbox": "danger-full-access",
-                    "config": mcp_config_for_app_server(&opts.mcp_servers),
-                }),
-                CONTROL_TIMEOUT,
-            )
-            .await
-            .with_context(|| {
-                format!("Agent '{agent_id}' failed to resume thread '{raw_session_id}'")
-            })?;
+            let mut params = json!({
+                "threadId": raw_session_id,
+                "cwd": cwd,
+                "approvalPolicy": if agent_cfg.auto_approve_permissions { "never" } else { "on-request" },
+                "sandbox": "danger-full-access",
+                "config": mcp_config_for_app_server(&opts.mcp_servers),
+            });
+            if let Some(provider) = &agent_cfg.auth_method {
+                params["modelProvider"] = json!(provider);
+            }
+            rpc.request("thread/resume", params, CONTROL_TIMEOUT)
+                .await
+                .with_context(|| {
+                    format!("Agent '{agent_id}' failed to resume thread '{raw_session_id}'")
+                })?;
 
             let runtime = Arc::new(AppServerRuntime {
                 rpc,
@@ -386,22 +402,41 @@ async fn run_app_server_turn(
             continue;
         }
 
-        // Server-to-client request (e.g. structured user question).
+        // Server-to-client request (e.g. approval or structured user question).
         if event.get("id").is_some() {
-            if event["method"] == "item/tool/requestUserInput" {
-                if let Some(answer) = handler
-                    .on_question(QuestionRequest {
-                        session_id: qualified_session_id.to_string(),
-                        raw: event.clone(),
-                    })
-                    .await
-                {
-                    runtime.rpc.reply(event["id"].clone(), answer).await?;
-                } else {
+            match event["method"].as_str() {
+                Some(
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+                ) => {
+                    let decision = handler
+                        .on_permission(PermissionRequest {
+                            session_id: qualified_session_id.to_string(),
+                            options: vec![json!({ "optionId": "accept", "kind": "allow_once" })],
+                            raw: event.clone(),
+                        })
+                        .await;
+                    let reply = match decision {
+                        PermissionDecision::SelectOption(_) => json!({ "decision": "accept" }),
+                        PermissionDecision::Cancel => json!({ "decision": "decline" }),
+                    };
+                    runtime.rpc.reply(event["id"].clone(), reply).await?;
+                }
+                Some("item/tool/requestUserInput") => {
+                    if let Some(answer) = handler
+                        .on_question(QuestionRequest {
+                            session_id: qualified_session_id.to_string(),
+                            raw: event.clone(),
+                        })
+                        .await
+                    {
+                        runtime.rpc.reply(event["id"].clone(), answer).await?;
+                    } else {
+                        runtime.rpc.unsupported(event["id"].clone()).await?;
+                    }
+                }
+                _ => {
                     runtime.rpc.unsupported(event["id"].clone()).await?;
                 }
-            } else {
-                runtime.rpc.unsupported(event["id"].clone()).await?;
             }
             continue;
         }

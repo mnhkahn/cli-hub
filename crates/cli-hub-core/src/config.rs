@@ -198,9 +198,21 @@ pub struct AgentConfig {
     /// Arguments passed when spawning the agent (e.g. `["acp"]` or `["--acp"]`).
     #[serde(default)]
     pub args: Vec<String>,
-    /// Endpoint URL for HTTP-based agents (e.g. OpenCode).
+    /// Endpoint URL for HTTP-based agents (e.g. OpenCode `http://127.0.0.1:4096`).
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Optional Basic Auth username for HTTP-based agents (e.g. `"opencode"`).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Optional Basic Auth password for HTTP-based agents (prefer `password_env` in config files).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional environment variable name holding the HTTP agent's Basic Auth password.
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// Optional sub-agent profile name (e.g. `"build"` for OpenCode).
+    #[serde(default)]
+    pub agent_name: Option<String>,
     /// Extra environment variables passed to the agent process.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
