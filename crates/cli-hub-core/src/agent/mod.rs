@@ -208,7 +208,7 @@ impl AgentHub {
         &self,
         session_id: &str,
         req: PromptRequest,
-        mut progress: Option<&mut ProgressObserver<'_>>,
+        progress: Option<&mut ProgressObserver<'_>>,
     ) -> Result<String> {
         let runtime = self.resolve_runtime(session_id).await?;
         {
@@ -222,7 +222,7 @@ impl AgentHub {
 
         let run_result = tokio::time::timeout(
             req.timeout,
-            run_acp_prompt(&runtime, &req.text, &req.images, progress.as_deref_mut()),
+            run_acp_prompt(&runtime, &req.text, &req.images, progress),
         )
         .await;
 

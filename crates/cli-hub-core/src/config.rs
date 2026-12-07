@@ -13,7 +13,7 @@ pub struct HubConfig {
     /// Global hub settings (state directory, default workspace, etc.).
     #[serde(default)]
     pub hub: HubSettings,
-    /// Registered external CLIs keyed by logical ID (e.g. `lark`, `ease`).
+    /// Registered external CLIs keyed by logical ID (e.g. `lark`, `cyeam`).
     #[serde(default)]
     pub clis: BTreeMap<String, CliConfig>,
     /// Global Skill Hub settings.
@@ -424,7 +424,7 @@ skills_target = "~/.gemini/config/skills"
     fn wildcard_matching_works() {
         assert!(matches_pattern("*", "lark-im"));
         assert!(matches_pattern("lark-*", "lark-im"));
-        assert!(!matches_pattern("lark-*", "ease-cli"));
+        assert!(!matches_pattern("lark-*", "cyeam-cli"));
         assert!(matches_pattern("*-im", "lark-im"));
         assert!(matches_pattern("a?c", "abc"));
         assert!(!matches_pattern("a?c", "abbc"));

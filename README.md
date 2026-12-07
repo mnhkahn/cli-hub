@@ -2,7 +2,7 @@
 
 一个可嵌入的 **Rust** 基础设施框架，用于：
 
-1. **配置化注册外部 CLI**（如 `lark-cli`、`ease-cli`）：统一提供同步调用（`exec` / 声明式 `action`）与流式事件订阅（`stream`，如 `lark-cli event consume`）。
+1. **配置化注册外部 CLI**（如 `lark-cli`、`cyeam-cli`）：统一提供同步调用（`exec` / 声明式 `action`）与流式事件订阅（`stream`，如 `lark-cli event consume`）。
 2. **Skill Hub（扫描、注册、Symlink 注入与提示词同步）**：自动扫描本机及已注册 CLI 的 `SKILL.md`，按规则通过符号链接（symlink）幂等注入到各系统 Agent 的技能目录，并追踪托管清单避免误删用户文件。
 3. **系统 Agent 注册与 ACP 调度**：通过配置注册本机已有的 Agent（Antigravity、Kilo、Cline 等），以统一的 ACP（JSON-RPC over stdio）接口管理会话、流式输出、权限响应与进程组回收。
 
@@ -28,7 +28,7 @@ flowchart TB
 
     subgraph Tools["外部 CLI（运行时动态调用）"]
         LARK["lark-cli<br/>IM 消息收发 / event consume"]
-        EASE["ease-cli<br/>业务工具 CLI"]
+        CYEAM["cyeam-cli<br/>业务工具 CLI"]
     end
 
     subgraph Agents["系统 Agent（ACP 常驻进程）"]
@@ -38,7 +38,7 @@ flowchart TB
     end
 
     CLIRT <-->|"exec / NDJSON stream"| LARK
-    CLIRT <-->|"exec"| EASE
+    CLIRT <-->|"exec"| CYEAM
 
     SKILL -.->|"扫描 SKILL.md"| Tools
     SKILL -.->|"Symlink + 提示词注入"| Agents
@@ -48,7 +48,7 @@ flowchart TB
     AGENT <-->|"ACP JSON-RPC"| CLINE
 
     AGY -.->|"按已注入 Skill 调用"| LARK
-    AGY -.->|"按已注入 Skill 调用"| EASE
+    AGY -.->|"按已注入 Skill 调用"| CYEAM
 ```
 
 ### 业务闭环（以 `mr-li` 为例）
@@ -60,13 +60,13 @@ sequenceDiagram
     participant M as mr-li (嵌入 cli-hub-core)
     participant A as 系统 Agent (ACP)
 
-    Note over M,A: 启动时 cli-hub-core 已将 lark-cli / ease-cli 的 Skill 通过 symlink 注入到 Agent 目录
+    Note over M,A: 启动时 cli-hub-core 已将 lark-cli / cyeam-cli 的 Skill 通过 symlink 注入到 Agent 目录
     M->>L: hub.cli().stream("lark", "listen_im")
     U->>L: 发送飞书消息
     L-->>M: 推送 NDJSON 事件
     M->>A: hub.agents().prompt(session_id, text)
     A->>A: 读取已注入的 Skill 与提示词
-    A->>L: 执行 lark-cli / ease-cli 完成任务
+    A->>L: 执行 lark-cli / cyeam-cli 完成任务
     A-->>M: ACP 流式返回结果
     M->>L: hub.cli().action("lark", "send_message", ...)
     L->>U: 回复飞书用户

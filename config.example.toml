@@ -35,11 +35,11 @@ args = ["event", "consume", "im.message.receive_v1"]
 framing = "ndjson"
 ready_stderr_marker = "ready"
 
-[clis.ease]
-bin = "ease-cli"
-description = "Ease 工具 CLI"
+[clis.cyeam]
+bin = "cyeam"
+description = "cyeam-cli 工具集（口算、拼音、直播、Trello、邮件等）"
 timeout_secs = 60
-skills_dirs = ["~/code/ease-cli/skills"]
+skills_dirs = ["~/.gemini/config/skills"]
 
 # ==========================================
 # 2. 全局 Skill Hub 配置

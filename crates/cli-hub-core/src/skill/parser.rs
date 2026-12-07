@@ -118,9 +118,9 @@ version: 1.2.0
 
     #[test]
     fn parses_multiline_description() {
-        let md = "---\nname: ease-tool\ndescription: >\n  Line one\n  Line two\n---\n";
+        let md = "---\nname: cyeam-tool\ndescription: >\n  Line one\n  Line two\n---\n";
         let meta = parse_frontmatter(md);
-        assert_eq!(meta.name.as_deref(), Some("ease-tool"));
+        assert_eq!(meta.name.as_deref(), Some("cyeam-tool"));
         assert_eq!(meta.description.as_deref(), Some("Line one Line two"));
     }
 }
