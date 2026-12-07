@@ -16,8 +16,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use stream::CliStream;
-use tokio::process::Command;
+use stream::{CliStream, StreamSpec};
+use tokio::{io::AsyncWriteExt, process::Command};
 
 /// Summary metadata for a registered CLI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +37,8 @@ pub struct ExecOptions {
     pub env: BTreeMap<String, String>,
     pub timeout: Option<Duration>,
     pub output_format: OutputFormat,
+    /// Optional raw bytes piped to the child process stdin.
+    pub stdin: Option<Vec<u8>>,
 }
 
 /// Result of a synchronous CLI execution (`exec` or `action`).
@@ -53,6 +55,19 @@ impl ExecOutput {
     pub fn success(&self) -> bool {
         self.exit_code == 0
     }
+}
+
+/// Result of updating a single registered CLI via its `update_cmd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliUpdateResult {
+    pub cli_id: String,
+    pub skipped: bool,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub message: String,
+    pub duration_ms: u64,
 }
 
 /// Runtime manager for all configured external CLIs.
@@ -102,7 +117,7 @@ impl CliRuntime {
             .timeout
             .unwrap_or_else(|| Duration::from_secs(cli.timeout_secs));
         let mut command = self.build_command(cli, args, opts.cwd.as_deref(), &opts.env)?;
-        run_command_with_timeout(&mut command, timeout, opts.output_format).await
+        run_command_with_timeout(&mut command, timeout, opts.output_format, opts.stdin).await
     }
 
     /// Execute a declarative `exec` action defined under `[clis.<id>.actions.<name>]`.
@@ -118,12 +133,17 @@ impl CliRuntime {
             action.kind == ActionKind::Exec,
             "action '{cli_id}.{action_name}' is a stream action; call `stream()` instead"
         );
-        let rendered = render_args(&action.args, &params)?;
+        let rendered = render_action_args(action, &params)?;
+        let stdin = match &action.stdin {
+            Some(tpl) => Some(render_single(tpl, &params)?.into_bytes()),
+            None => None,
+        };
         let opts = ExecOptions {
             cwd: None,
             env: action.env.clone(),
             timeout: action.timeout_secs.map(Duration::from_secs),
             output_format: action.output_format,
+            stdin,
         };
         self.exec(cli_id, &rendered, opts).await
     }
@@ -141,14 +161,25 @@ impl CliRuntime {
             action.kind == ActionKind::Stream,
             "action '{cli_id}.{action_name}' is an exec action; call `action()` instead"
         );
-        let rendered = render_args(&action.args, &params)?;
-        let mut command = self.build_command(cli, &rendered, None, &action.env)?;
-        CliStream::spawn(
-            &mut command,
-            action.framing,
-            action.ready_stderr_marker.as_deref(),
-        )
-        .await
+        let rendered = render_action_args(action, &params)?;
+        let mut env = cli.env.clone();
+        env.extend(action.env.clone());
+        let spec = StreamSpec {
+            bin: if cli.bin.starts_with('~') {
+                expand_path(&cli.bin)
+            } else {
+                PathBuf::from(&cli.bin)
+            },
+            args: rendered,
+            cwd: self.resolve_cwd(cli, None),
+            env,
+            remove_env: cli.remove_env.clone(),
+            framing: action.framing,
+            ready_marker: action.ready_stderr_marker.clone(),
+            restart_on_exit: action.restart_on_exit,
+            restart_backoff_ms: action.restart_backoff_ms,
+        };
+        CliStream::spawn(spec).await
     }
 
     /// Run the configured `update_cmd` for a CLI, if present.
@@ -168,8 +199,64 @@ impl CliRuntime {
             &mut command,
             Duration::from_secs(cli.timeout_secs.max(300)),
             OutputFormat::Text,
+            None,
         )
         .await
+    }
+
+    /// Run `update_cmd` for every registered CLI that configures one, returning a per-CLI report.
+    ///
+    /// CLIs without `update_cmd` are marked `skipped = true`; failures on one CLI do not abort others.
+    pub async fn update_all(&self) -> Vec<CliUpdateResult> {
+        let mut results = Vec::with_capacity(self.cfg.clis.len());
+        for (cli_id, cli) in &self.cfg.clis {
+            if cli.update_cmd.is_empty() {
+                results.push(CliUpdateResult {
+                    cli_id: cli_id.clone(),
+                    skipped: true,
+                    success: true,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    message: "no update_cmd configured".to_string(),
+                    duration_ms: 0,
+                });
+                continue;
+            }
+            match self.update(cli_id).await {
+                Ok(out) => {
+                    let success = out.success();
+                    let message = if success {
+                        "updated successfully".to_string()
+                    } else {
+                        format!("update exited with code {}", out.exit_code)
+                    };
+                    results.push(CliUpdateResult {
+                        cli_id: cli_id.clone(),
+                        skipped: false,
+                        success,
+                        exit_code: Some(out.exit_code),
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                        message,
+                        duration_ms: out.duration_ms,
+                    });
+                }
+                Err(e) => {
+                    results.push(CliUpdateResult {
+                        cli_id: cli_id.clone(),
+                        skipped: false,
+                        success: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        message: e.to_string(),
+                        duration_ms: 0,
+                    });
+                }
+            }
+        }
+        results
     }
 
     fn get_action<'a>(
@@ -231,18 +318,32 @@ async fn run_command_with_timeout(
     command: &mut Command,
     timeout: Duration,
     output_format: OutputFormat,
+    stdin_payload: Option<Vec<u8>>,
 ) -> Result<ExecOutput> {
     #[cfg(unix)]
     command.process_group(0);
 
     let started = Instant::now();
-    let child = command
-        .stdin(Stdio::null())
+    let mut child = command
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("failed to spawn CLI process")?;
+
+    if let Some(payload) = stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
 
     #[cfg(unix)]
     let pid = child.id();
@@ -290,6 +391,29 @@ async fn run_command_with_timeout(
         json,
         duration_ms,
     })
+}
+
+/// Render an [`ActionConfig`]'s required `args` and conditional `optional_args`.
+pub fn render_action_args(action: &ActionConfig, params: &Value) -> Result<Vec<String>> {
+    let mut rendered = render_args(&action.args, params)?;
+    for (key, templates) in &action.optional_args {
+        if let Some(val) = lookup_param(params, key)
+            && is_truthy(val)
+        {
+            rendered.extend(render_args(templates, params)?);
+        }
+    }
+    Ok(rendered)
+}
+
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
 }
 
 /// Render an array of argument templates safely without invoking a shell.
@@ -414,6 +538,82 @@ ready_stderr_marker = "ready"
             Some(StreamEvent::Json(v)) => assert_eq!(v, json!({"seq": 2})),
             other => panic!("unexpected event: {other:?}"),
         }
+        stream.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn action_supports_stdin_optional_args_and_stream_auto_restart() {
+        let cfg = Arc::new(
+            HubConfig::from_toml_str(
+                r#"
+[clis.tool]
+bin = "/bin/sh"
+
+[clis.tool.actions.pipe_card]
+kind = "exec"
+args = ["-c", "body=$(cat); printf '{\"flag\":\"%s\",\"body\":%s}' \"${1:-none}\" \"$body\"", "--"]
+stdin = "{{payload}}"
+output_format = "json"
+[clis.tool.actions.pipe_card.optional_args]
+thread = ["--in-thread"]
+
+[clis.tool.actions.flaky]
+kind = "stream"
+args = ["-c", "printf '{\"ping\":1}\n'; exit 1"]
+framing = "ndjson"
+restart_on_exit = true
+restart_backoff_ms = 50
+"#,
+            )
+            .unwrap(),
+        );
+
+        let rt = CliRuntime::new(cfg);
+
+        // 1. stdin + optional_args omitted when false
+        let out1 = rt
+            .action(
+                "tool",
+                "pipe_card",
+                json!({"payload": {"card": "ok"}, "thread": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out1.json,
+            Some(json!({"flag": "none", "body": {"card": "ok"}}))
+        );
+
+        // 2. stdin + optional_args included when true
+        let out2 = rt
+            .action(
+                "tool",
+                "pipe_card",
+                json!({"payload": {"card": "v2"}, "thread": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out2.json,
+            Some(json!({"flag": "--in-thread", "body": {"card": "v2"}}))
+        );
+
+        // 3. stream auto-restarts on exit and emits Restarting then next ping
+        let mut stream = rt.stream("tool", "flaky", json!({})).await.unwrap();
+        assert!(
+            matches!(stream.recv().await, Some(StreamEvent::Json(v)) if v == json!({"ping": 1}))
+        );
+        assert!(matches!(
+            stream.recv().await,
+            Some(StreamEvent::Restarting {
+                attempt: 1,
+                last_code: Some(1),
+                ..
+            })
+        ));
+        assert!(
+            matches!(stream.recv().await, Some(StreamEvent::Json(v)) if v == json!({"ping": 1}))
+        );
         stream.stop().await.unwrap();
     }
 }

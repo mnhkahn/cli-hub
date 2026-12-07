@@ -271,6 +271,18 @@ impl SkillHub {
                     let link_path = target_root.join(&skill.name);
                     let was_managed = managed.contains_key(&skill.name);
 
+                    // If the skill already lives directly at the target path (e.g. a CLI's
+                    // skills_dir is the same directory as an Agent's skills_target), never
+                    // treat it as a conflict or register it as a managed symlink.
+                    if paths_equivalent(&link_path, &skill.source_dir)
+                        && !std::fs::symlink_metadata(&link_path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        managed.remove(&skill.name);
+                        agent_report.unchanged.push(skill.name.clone());
+                        continue;
+                    }
+
                     match std::fs::symlink_metadata(&link_path) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             create_dir_symlink(&skill.source_dir, &link_path)?;
@@ -685,5 +697,54 @@ inject_skills = ["*"]
         let doc = hub.doctor().unwrap();
         assert_eq!(doc.total_skills, 1);
         assert!(doc.broken_symlinks.is_empty());
+    }
+
+    #[test]
+    fn same_dir_skill_is_never_treated_as_conflict_or_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let shared = tmp.path().join("shared_skills");
+        let cyeam_skill = shared.join("cyeam-pinyin");
+        std::fs::create_dir_all(&cyeam_skill).unwrap();
+        std::fs::write(
+            cyeam_skill.join("SKILL.md"),
+            "---\nname: cyeam-pinyin\ndescription: Pinyin practice\n---\n",
+        )
+        .unwrap();
+
+        let state_dir = tmp.path().join("state");
+        let toml = format!(
+            r#"
+[hub]
+state_dir = "{state}"
+
+[skills]
+conflict_policy = "backup"
+
+[clis.cyeam]
+bin = "/bin/sh"
+skills_dirs = ["{shared}"]
+
+[agents.agy]
+protocol = "acp"
+bin = "/bin/sh"
+args = []
+skills_target = "{shared}"
+inject_skills = ["*"]
+"#,
+            state = state_dir.display(),
+            shared = shared.display(),
+        );
+
+        let hub = SkillHub::new(Arc::new(HubConfig::from_toml_str(&toml).unwrap()));
+        let report = hub.sync(None).unwrap();
+        assert!(report.agents[0].conflicts.is_empty());
+        assert_eq!(report.agents[0].unchanged, vec!["cyeam-pinyin"]);
+        assert!(
+            !std::fs::symlink_metadata(&cyeam_skill)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(cyeam_skill.join("SKILL.md").is_file());
     }
 }

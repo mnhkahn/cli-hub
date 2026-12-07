@@ -117,6 +117,14 @@ pub struct ActionConfig {
     /// Argument templates, e.g. `["im", "+messages-send", "--receive-id", "{{receive_id}}"]`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Conditional arguments appended when the named parameter is present and truthy/non-null.
+    ///
+    /// Example: `thread = ["--reply-in-thread"]`, `file = ["--file", "{{file}}"]`.
+    #[serde(default)]
+    pub optional_args: BTreeMap<String, Vec<String>>,
+    /// Optional template rendered and written to the child process stdin (useful for large JSON payloads).
+    #[serde(default)]
+    pub stdin: Option<String>,
     /// Expected output format for `exec` actions.
     #[serde(default)]
     pub output_format: OutputFormat,
@@ -129,12 +137,19 @@ pub struct ActionConfig {
     /// Optional stderr marker indicating a streaming process is ready.
     #[serde(default)]
     pub ready_stderr_marker: Option<String>,
-    /// Whether a streaming process should auto-restart on unexpected exit.
+    /// Whether a streaming process should auto-restart on unexpected exit with exponential backoff.
     #[serde(default)]
     pub restart_on_exit: bool,
+    /// Initial backoff in milliseconds before restarting an exited stream (default: 1000, max: 30000).
+    #[serde(default = "default_restart_backoff_ms")]
+    pub restart_backoff_ms: u64,
     /// Extra environment variables for this action.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+fn default_restart_backoff_ms() -> u64 {
+    1000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -159,7 +174,7 @@ pub struct SkillsConfig {
     pub conflict_policy: ConflictPolicy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentProtocol {
     #[default]

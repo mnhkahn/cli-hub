@@ -34,6 +34,8 @@ kind = "stream"
 args = ["event", "consume", "im.message.receive_v1"]
 framing = "ndjson"
 ready_stderr_marker = "ready"
+restart_on_exit = true
+restart_backoff_ms = 1000
 
 [clis.cyeam]
 bin = "cyeam"
@@ -84,4 +86,13 @@ args = ["--acp", "--provider", "cline"]
 init_timeout_secs = 30
 auto_approve_permissions = true
 skills_target = "~/.cline/skills"
+inject_skills = ["*"]
+
+[agents.trae]
+name = "TRAE 国内版"
+protocol = "app-server"
+bin = "traecli"
+args = ["app-server", "--listen", "stdio://"]
+init_timeout_secs = 30
+auto_approve_permissions = true
 inject_skills = ["*"]

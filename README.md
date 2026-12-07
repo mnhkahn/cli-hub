@@ -2,9 +2,9 @@
 
 一个可嵌入的 **Rust** 基础设施框架，用于：
 
-1. **配置化注册外部 CLI**（如 `lark-cli`、`cyeam-cli`）：统一提供同步调用（`exec` / 声明式 `action`）与流式事件订阅（`stream`，如 `lark-cli event consume`）。
-2. **Skill Hub（扫描、注册、Symlink 注入与提示词同步）**：自动扫描本机及已注册 CLI 的 `SKILL.md`，按规则通过符号链接（symlink）幂等注入到各系统 Agent 的技能目录，并追踪托管清单避免误删用户文件。
-3. **系统 Agent 注册与 ACP 调度**：通过配置注册本机已有的 Agent（Antigravity、Kilo、Cline 等），以统一的 ACP（JSON-RPC over stdio）接口管理会话、流式输出、权限响应与进程组回收。
+1. **配置化注册外部 CLI**（如 `lark-cli`、`cyeam-cli`）：统一提供同步调用（`exec` / 声明式 `action`，支持 `optional_args` 条件参数与 `stdin` 传参）与常驻流式事件订阅（`stream`，如 `lark-cli event consume`，内置指数退避 `restart_on_exit` 自动重连）。
+2. **Skill Hub（扫描、注册、Symlink 注入与提示词同步）**：自动扫描本机及已注册 CLI 的 `SKILL.md`，按规则通过符号链接（symlink）幂等注入到各系统 Agent 的技能目录，自动识别同目录避免误报冲突，并追踪托管清单防止误删用户文件。
+3. **系统 Agent 注册与多协议调度**：内置 **ACP**（Antigravity、Kilo、Cline 等）与 **app-server**（TRAE CLI 2.0）后端，支持通过 `AgentBackend` trait 扩展 OpenCode HTTP / OpenRouter 等自定义后端；内置会话元数据持久化（跨重启恢复保留 `cwd` / `mcp_servers` / `model`）、模型列表与动态切模型（`models` / `set_model`），以及可插拔的权限/提问交互回调（`InteractionHandler`）。
 
 ## 架构图
 
@@ -136,6 +136,16 @@ async fn main() -> anyhow::Result<()> {
 # 生成默认配置 ~/.config/cli-hub/hub.toml
 cargo run -p cli-hub -- init
 
+# 全局状态总览 & 配置查看/校验
+cargo run -p cli-hub -- status
+cargo run -p cli-hub -- config path
+cargo run -p cli-hub -- config show          # 支持 --json
+cargo run -p cli-hub -- config validate
+
+# 集中升级所有已注册 CLI 并自动重新同步 Skill 软链
+cargo run -p cli-hub -- upgrade
+cargo run -p cli-hub -- cli update --all     # 仅批量升级 CLI
+
 # 查看已注册 CLI / 执行声明式 Action
 cargo run -p cli-hub -- cli list
 cargo run -p cli-hub -- cli action lark send_message --params '{"receive_id":"ou_xxx","content":"{\"text\":\"hi\"}"}'
@@ -149,3 +159,7 @@ cargo run -p cli-hub -- skill doctor
 cargo run -p cli-hub -- agent list
 cargo run -p cli-hub -- agent prompt kilo "你好，请列出你当前可用的 skills"
 ```
+
+## 自带 Skill
+
+仓库内提供 [skills/cli-hub/SKILL.md](skills/cli-hub/SKILL.md)，可通过 `cli-hub skill register ./skills/cli-hub` 注册并同步给各系统 Agent，让 Agent 也能直接调用 `cli-hub` 查看配置、同步 Skill 或集中升级 CLI。

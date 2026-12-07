@@ -34,6 +34,23 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Show consolidated management status across CLIs, Skills, Agents, and diagnostics.
+    Status {
+        /// Output as JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and validate the active configuration.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Upgrade all registered CLIs (with `update_cmd`) and re-sync Skills to all Agents.
+    Upgrade {
+        /// Output full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage and invoke registered external CLIs.
     Cli {
         #[command(subcommand)]
@@ -44,11 +61,25 @@ enum Commands {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
-    /// Inspect and invoke registered system Agents via ACP.
+    /// Inspect and invoke registered system Agents via ACP/app-server.
     Agent {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the active configuration file path.
+    Path,
+    /// Print the effective parsed configuration.
+    Show {
+        /// Output as JSON instead of TOML.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate the configuration file.
+    Validate,
 }
 
 #[derive(Subcommand)]
@@ -76,8 +107,13 @@ enum CliCmd {
         #[arg(long, default_value = "{}")]
         params: String,
     },
-    /// Run the configured `update_cmd` for a registered CLI.
-    Update { cli_id: String },
+    /// Run the configured `update_cmd` for one CLI or all CLIs (`--all`).
+    Update {
+        cli_id: Option<String>,
+        /// Update all registered CLIs that configure `update_cmd`.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -147,10 +183,88 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Config {
+        cmd: ConfigCmd::Path,
+    } = args.command
+    {
+        println!("{}", config_path.display());
+        return Ok(());
+    }
+
     let hub = CliHub::from_file(&config_path)?;
 
     match args.command {
         Commands::Init { .. } => unreachable!(),
+        Commands::Status { json } => {
+            let status = hub.status()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "Config : {}",
+                    status
+                        .config_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<in-memory>".to_string())
+                );
+                println!("State  : {}", status.state_dir.display());
+                let cli_ok = status.clis.iter().filter(|c| c.available).count();
+                let agent_ok = status.agents.iter().filter(|a| a.available).count();
+                println!("CLIs   : {cli_ok}/{} available", status.clis.len());
+                println!("Skills : {} discovered", status.skills_count);
+                println!("Agents : {agent_ok}/{} available", status.agents.len());
+                if !status.doctor.broken_symlinks.is_empty() {
+                    println!("Broken symlinks:");
+                    for b in &status.doctor.broken_symlinks {
+                        println!("  - {b}");
+                    }
+                }
+                if !status.doctor.missing_cli_bins.is_empty() {
+                    println!("Missing CLI binaries:");
+                    for m in &status.doctor.missing_cli_bins {
+                        println!("  - {m}");
+                    }
+                }
+            }
+        }
+        Commands::Config { cmd } => match cmd {
+            ConfigCmd::Path => unreachable!(),
+            ConfigCmd::Show { json } => {
+                if json {
+                    println!("{}", hub.export_config_json()?);
+                } else {
+                    print!("{}", hub.export_config_toml()?);
+                }
+            }
+            ConfigCmd::Validate => {
+                println!("Config OK: {}", config_path.display());
+            }
+        },
+        Commands::Upgrade { json } => {
+            let report = hub.upgrade_all().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for r in &report.cli_updates {
+                    let tag = if r.skipped {
+                        "SKIP"
+                    } else if r.success {
+                        "OK"
+                    } else {
+                        "FAIL"
+                    };
+                    println!("[{tag:<4}] {:<14} {}", r.cli_id, r.message);
+                }
+                println!(
+                    "Skills synced across {} agent(s).",
+                    report.skill_sync.agents.len()
+                );
+            }
+            if report.cli_updates.iter().any(|r| !r.success) {
+                std::process::exit(1);
+            }
+        }
         Commands::Cli { cmd } => match cmd {
             CliCmd::List => {
                 for c in hub.cli().list() {
@@ -213,6 +327,15 @@ async fn main() -> Result<()> {
                         StreamEvent::ParseError { raw, error } => {
                             eprintln!("parse error ({error}): {raw}");
                         }
+                        StreamEvent::Restarting {
+                            attempt,
+                            backoff_ms,
+                            last_code,
+                        } => {
+                            eprintln!(
+                                "stream exited ({last_code:?}), restarting attempt #{attempt} in {backoff_ms}ms..."
+                            );
+                        }
                         StreamEvent::Exited { code } => {
                             eprintln!("stream exited: {code:?}");
                             break;
@@ -220,14 +343,34 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            CliCmd::Update { cli_id } => {
-                let out = hub.cli().update(&cli_id).await?;
-                print!("{}", out.stdout);
-                if !out.stderr.is_empty() {
-                    eprint!("{}", out.stderr);
-                }
-                if !out.success() {
-                    std::process::exit(out.exit_code);
+            CliCmd::Update { cli_id, all } => {
+                if all {
+                    let results = hub.cli().update_all().await;
+                    let mut any_failed = false;
+                    for r in results {
+                        let tag = if r.skipped {
+                            "SKIP"
+                        } else if r.success {
+                            "OK"
+                        } else {
+                            any_failed = true;
+                            "FAIL"
+                        };
+                        println!("[{tag:<4}] {:<14} {}", r.cli_id, r.message);
+                    }
+                    if any_failed {
+                        std::process::exit(1);
+                    }
+                } else {
+                    let id = cli_id.context("specify <cli_id> or pass --all")?;
+                    let out = hub.cli().update(&id).await?;
+                    print!("{}", out.stdout);
+                    if !out.stderr.is_empty() {
+                        eprint!("{}", out.stderr);
+                    }
+                    if !out.success() {
+                        std::process::exit(out.exit_code);
+                    }
                 }
             }
         },
