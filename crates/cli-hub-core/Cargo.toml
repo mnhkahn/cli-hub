@@ -1,0 +1,20 @@
+[package]
+name = "cli-hub-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core embeddable engine for cli-hub: CLI registry, Skill Hub, and ACP Agent runtime"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

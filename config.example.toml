@@ -1,0 +1,87 @@
+# cli-hub 示例配置文件
+# 默认加载路径：~/.config/cli-hub/hub.toml
+
+[hub]
+state_dir = "~/.local/state/cli-hub"
+# default_workspace = "~/workspace"
+
+# ==========================================
+# 1. 注册外部 CLI（可执行能力 + 自带 Skill）
+# ==========================================
+[clis.lark]
+bin = "lark-cli"
+description = "飞书官方 CLI，提供 IM、文档、任务、事件流能力"
+timeout_secs = 60
+skills_dirs = ["~/.agents/skills"]
+skill_filter = ["lark-*"]
+
+[clis.lark.actions.send_message]
+kind = "exec"
+args = [
+    "im",
+    "+messages-send",
+    "--receive-id",
+    "{{receive_id}}",
+    "--msg-type",
+    "{{msg_type|text}}",
+    "--content",
+    "{{content}}",
+]
+output_format = "json"
+
+[clis.lark.actions.listen_im]
+kind = "stream"
+args = ["event", "consume", "im.message.receive_v1"]
+framing = "ndjson"
+ready_stderr_marker = "ready"
+
+[clis.ease]
+bin = "ease-cli"
+description = "Ease 工具 CLI"
+timeout_secs = 60
+skills_dirs = ["~/code/ease-cli/skills"]
+
+# ==========================================
+# 2. 全局 Skill Hub 配置
+# ==========================================
+[skills]
+scan_dirs = ["~/.config/cli-hub/skills"]
+prompt_dirs = ["~/.config/cli-hub/prompts"]
+# 冲突策略：skip（跳过非托管文件）| backup（备份后替换）
+conflict_policy = "skip"
+
+# ==========================================
+# 3. 注册系统 Agent（ACP 调度 + Skill Symlink 注入）
+# ==========================================
+[agents.antigravity]
+name = "Antigravity CLI"
+protocol = "acp"
+bin = "agy"
+args = ["acp"]
+init_timeout_secs = 30
+auth_method = "oauth-personal"
+auto_approve_permissions = true
+skills_target = "~/.gemini/config/skills"
+prompt_target = "~/.gemini/GEMINI.md"
+inject_skills = ["*"]
+
+[agents.kilo]
+name = "Kilo CLI"
+protocol = "acp"
+bin = "kilo"
+args = ["acp"]
+init_timeout_secs = 90
+default_model = "kilo/kilo-auto/free"
+auto_approve_permissions = true
+skills_target = "~/.config/kilo/skills"
+inject_skills = ["*"]
+
+[agents.cline]
+name = "Cline CLI"
+protocol = "acp"
+bin = "cline"
+args = ["--acp", "--provider", "cline"]
+init_timeout_secs = 30
+auto_approve_permissions = true
+skills_target = "~/.cline/skills"
+inject_skills = ["*"]
