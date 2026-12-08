@@ -12,28 +12,37 @@ state_dir = "~/.local/state/cli-hub"
 bin = "lark-cli"
 description = "飞书官方 CLI，提供 IM、文档、任务、事件流能力"
 timeout_secs = 60
-skills_dirs = ["~/.agents/skills"]
+# 按本机实际安装位置配置 lark-* 技能目录（如 ~/.agents/skills 或 ~/.trae/skills）
+skills_dirs = ["~/.agents/skills", "~/.trae/skills"]
 skill_filter = ["lark-*"]
+# 如需隔离多机器人 event bus，可通过 env_from 从宿主机环境变量注入（避免明文写密钥）
+# [clis.lark.env_from]
+# LARKSUITE_CLI_CONFIG_DIR = "MY_BOT_LARK_CONFIG_DIR"
+# 如需参与 `cli-hub upgrade` 集中升级，取消下面注释：
+# update_cmd = ["npm", "update", "-g", "@larksuite/cli"]
 
+# 向群聊发送文本消息（通过 stdin 传正文，避免命令行转义/长度限制）
 [clis.lark.actions.send_message]
 kind = "exec"
-args = [
-    "im",
-    "+messages-send",
-    "--receive-id",
-    "{{receive_id}}",
-    "--msg-type",
-    "{{msg_type|text}}",
-    "--content",
-    "{{content}}",
-]
+args = ["im", "+messages-send", "--as", "bot", "--chat-id", "{{chat_id}}", "--text", "-"]
+stdin = "{{text}}"
 output_format = "json"
 
+# 回复指定消息（支持幂等键）
+[clis.lark.actions.reply_message]
+kind = "exec"
+args = ["im", "+messages-reply", "--as", "bot", "--message-id", "{{message_id}}", "--text", "-"]
+stdin = "{{text}}"
+output_format = "json"
+[clis.lark.actions.reply_message.optional_args]
+idempotency_key = ["--idempotency-key", "{{idempotency_key}}"]
+
+# 常驻消费飞书消息事件流（CliStream 会保活 stdin，停止时优雅关停）
 [clis.lark.actions.listen_im]
 kind = "stream"
-args = ["event", "consume", "im.message.receive_v1"]
+args = ["event", "consume", "im.message.receive_v1", "--as", "bot"]
 framing = "ndjson"
-ready_stderr_marker = "ready"
+ready_stderr_marker = "[event] ready"
 restart_on_exit = true
 restart_backoff_ms = 1000
 
@@ -42,6 +51,7 @@ bin = "cyeam"
 description = "cyeam-cli 工具集（口算、拼音、直播、Trello、邮件等）"
 timeout_secs = 60
 skills_dirs = ["~/.gemini/config/skills"]
+# update_cmd = ["cyeam", "upgrade"]
 
 # ==========================================
 # 2. 全局 Skill Hub 配置
@@ -53,7 +63,7 @@ prompt_dirs = ["~/.config/cli-hub/prompts"]
 conflict_policy = "skip"
 
 # ==========================================
-# 3. 注册系统 Agent（ACP 调度 + Skill Symlink 注入）
+# 3. 注册系统 Agent（ACP / app-server / HTTP + Skill Symlink 注入）
 # ==========================================
 [agents.antigravity]
 name = "Antigravity CLI"
@@ -87,6 +97,17 @@ init_timeout_secs = 30
 auto_approve_permissions = true
 skills_target = "~/.cline/skills"
 inject_skills = ["*"]
+
+# 标准 ACP Agent（使用 configOptions + session/set_config_option 切换模型）
+# [agents.traex]
+# name = "TRAE X (ACP)"
+# protocol = "acp"
+# bin = "traex"
+# args = ["acp"]
+# init_timeout_secs = 30
+# auto_approve_permissions = true
+# skills_target = "~/.trae/skills"
+# inject_skills = ["*"]
 
 [agents.trae]
 name = "TRAE 国内版"

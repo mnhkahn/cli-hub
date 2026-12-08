@@ -76,6 +76,11 @@ impl AppServerBackend {
         for (k, v) in &agent_cfg.env {
             command.env(k, v);
         }
+        for (target, host_key) in &agent_cfg.env_from {
+            if let Ok(val) = std::env::var(host_key) {
+                command.env(target, val);
+            }
+        }
 
         let rpc = Rpc::spawn(&mut command).with_context(|| {
             format!(

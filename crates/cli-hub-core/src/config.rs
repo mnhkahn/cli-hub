@@ -61,6 +61,10 @@ pub struct CliConfig {
     /// Extra environment variables injected when executing this CLI.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Map of `<target_env> = "<host_env_name>"` copied from the host environment at runtime
+    /// so secrets never need to be stored in plain text inside `hub.toml`.
+    #[serde(default)]
+    pub env_from: BTreeMap<String, String>,
     /// Environment variables explicitly removed before spawning.
     #[serde(default)]
     pub remove_env: Vec<String>,
@@ -216,6 +220,9 @@ pub struct AgentConfig {
     /// Extra environment variables passed to the agent process.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Map of `<target_env> = "<host_env_name>"` copied from the host environment at runtime.
+    #[serde(default)]
+    pub env_from: BTreeMap<String, String>,
     /// Environment variables explicitly removed before spawning the agent.
     #[serde(default)]
     pub remove_env: Vec<String>,

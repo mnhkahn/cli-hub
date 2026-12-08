@@ -18,8 +18,8 @@
 //! let _out = hub
 //!     .cli()
 //!     .action("lark", "send_message", json!({
-//!         "receive_id": "ou_xxx",
-//!         "content": "{\"text\":\"hello\"}"
+//!         "chat_id": "oc_xxx",
+//!         "text": "hello"
 //!     }))
 //!     .await?;
 //!

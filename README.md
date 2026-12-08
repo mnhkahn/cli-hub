@@ -103,25 +103,27 @@ async fn main() -> anyhow::Result<()> {
         .create_session("antigravity", SessionOptions::default())
         .await?;
 
-    // 3. 订阅 lark-cli 事件流
+    // 3. 订阅 lark-cli 事件流（consume 输出已扁平化的顶层字段）
     let mut events = hub.cli().stream("lark", "listen_im", json!({})).await?;
     while let Some(StreamEvent::Json(ev)) = events.recv().await {
-        let text = ev["event"]["message"]["content"].as_str().unwrap_or("");
-        let receive_id = ev["event"]["sender"]["sender_id"]["open_id"]
-            .as_str()
-            .unwrap_or("");
+        let text = ev["content"].as_str().unwrap_or("");
+        let message_id = ev["message_id"].as_str().unwrap_or("");
+        if text.is_empty() || message_id.is_empty() {
+            continue;
+        }
 
         // 4. 交给已注入 Skill 的 Agent 执行
         let reply = hub.agents().prompt(&session_id, text).await?;
 
-        // 5. 通过 lark-cli 回复消息
+        // 5. 通过 lark-cli 回复消息（正文走 stdin，支持幂等键）
         hub.cli()
             .action(
                 "lark",
-                "send_message",
+                "reply_message",
                 json!({
-                    "receive_id": receive_id,
-                    "content": json!({ "text": reply }).to_string(),
+                    "message_id": message_id,
+                    "idempotency_key": message_id,
+                    "text": reply,
                 }),
             )
             .await?;
@@ -148,7 +150,7 @@ cargo run -p cli-hub -- cli update --all     # 仅批量升级 CLI
 
 # 查看已注册 CLI / 执行声明式 Action
 cargo run -p cli-hub -- cli list
-cargo run -p cli-hub -- cli action lark send_message --params '{"receive_id":"ou_xxx","content":"{\"text\":\"hi\"}"}'
+cargo run -p cli-hub -- cli action lark send_message --params '{"chat_id":"oc_xxx","text":"hi"}'
 
 # 扫描、注入 Skill symlink 与健康检查
 cargo run -p cli-hub -- skill list

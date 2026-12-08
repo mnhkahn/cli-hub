@@ -1,7 +1,9 @@
 //! Managed streaming subprocess for long-running CLI event consumers (e.g. `lark-cli event consume`).
 //!
-//! Supports bounded NDJSON / line framing, optional stderr ready-marker detection,
-//! exponential-backoff auto-restart (`restart_on_exit`), and process-group cleanup on stop/drop.
+//! Keeps `stdin` open (`Stdio::piped()`) for the lifetime of the child process so CLIs that treat
+//! stdin EOF as a shutdown signal (such as `lark-cli event consume`) stay running until stopped.
+//! On `stop()`, closes `stdin`, sends `SIGTERM` to the process group, waits briefly for graceful
+//! shutdown (allowing server-side subscription cleanup), and only falls back to `SIGKILL` if needed.
 
 use crate::config::StreamFraming;
 use anyhow::{Context, Result, ensure};
@@ -18,12 +20,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::{mpsc, oneshot},
+    process::{Child, ChildStdin, Command},
+    sync::{mpsc, oneshot, watch},
 };
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BACKOFF_MS: u64 = 30_000;
 const HEALTHY_RESET_SECS: u64 = 30;
 
@@ -80,18 +83,22 @@ impl StreamSpec {
 
 /// Handle to a running streaming CLI process (optionally supervised with auto-restart).
 ///
-/// Dropping this handle kills the active subprocess group cleanly.
+/// Call [`CliStream::stop`] for graceful shutdown (stdin EOF + `SIGTERM` + bounded wait).
+/// Dropping this handle also signals graceful termination and aborts the supervisor.
 pub struct CliStream {
     rx: mpsc::Receiver<StreamEvent>,
     active_pgid: Arc<AtomicI32>,
     stopped: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for CliStream {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
-        kill_pgid(&self.active_pgid);
+        let _ = self.stop_tx.send(true);
+        // Send SIGTERM (not SIGKILL) on Drop so subscription-based CLIs can clean up.
+        signal_pgid(&self.active_pgid, false);
         if let Some(handle) = self.supervisor.take() {
             handle.abort();
         }
@@ -103,13 +110,14 @@ impl CliStream {
         let (tx, rx) = mpsc::channel(256);
         let active_pgid = Arc::new(AtomicI32::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = watch::channel(false);
 
         let (init_tx, init_rx) = oneshot::channel::<Result<()>>();
 
         let sup_pgid = active_pgid.clone();
         let sup_stopped = stopped.clone();
         let supervisor = tokio::spawn(async move {
-            run_supervisor(spec, tx, sup_pgid, sup_stopped, init_tx).await;
+            run_supervisor(spec, tx, sup_pgid, sup_stopped, stop_rx, init_tx).await;
         });
 
         let init_result = init_rx
@@ -117,8 +125,8 @@ impl CliStream {
             .context("streaming CLI supervisor terminated during startup")?;
         if let Err(e) = init_result {
             stopped.store(true, Ordering::SeqCst);
-            kill_pgid(&active_pgid);
-            supervisor.abort();
+            let _ = stop_tx.send(true);
+            let _ = supervisor.await;
             return Err(e);
         }
 
@@ -126,6 +134,7 @@ impl CliStream {
             rx,
             active_pgid,
             stopped,
+            stop_tx,
             supervisor: Some(supervisor),
         })
     }
@@ -135,12 +144,12 @@ impl CliStream {
         self.rx.recv().await
     }
 
-    /// Explicitly terminate the streaming CLI process group and stop auto-restart.
+    /// Gracefully stop the streaming CLI (closes stdin, sends `SIGTERM`, falls back to `SIGKILL`
+    /// after a short grace period) and awaits supervisor & reader task cleanup.
     pub async fn stop(mut self) -> Result<()> {
         self.stopped.store(true, Ordering::SeqCst);
-        kill_pgid(&self.active_pgid);
+        let _ = self.stop_tx.send(true);
         if let Some(handle) = self.supervisor.take() {
-            handle.abort();
             let _ = handle.await;
         }
         Ok(())
@@ -152,20 +161,22 @@ async fn run_supervisor(
     tx: mpsc::Sender<StreamEvent>,
     active_pgid: Arc<AtomicI32>,
     stopped: Arc<AtomicBool>,
+    mut stop_rx: watch::Receiver<bool>,
     init_tx: oneshot::Sender<Result<()>>,
 ) {
     let mut init_tx = Some(init_tx);
     let mut attempt: u32 = 0;
 
     loop {
-        if stopped.load(Ordering::SeqCst) {
+        if stopped.load(Ordering::SeqCst) || *stop_rx.borrow() {
             break;
         }
 
         let started = Instant::now();
         let mut command = spec.build_command();
+        // Keep stdin piped and open: CLIs like `lark-cli event consume` treat stdin EOF as exit.
         let spawned = command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -185,20 +196,9 @@ async fn run_supervisor(
                     let _ = tx.send(StreamEvent::Exited { code: None }).await;
                     return;
                 }
-                attempt = attempt.saturating_add(1);
-                let backoff = compute_backoff(spec.restart_backoff_ms, attempt);
-                if tx
-                    .send(StreamEvent::Restarting {
-                        attempt,
-                        backoff_ms: backoff,
-                        last_code: None,
-                    })
-                    .await
-                    .is_err()
-                {
+                if !wait_backoff(&spec, &tx, &mut attempt, None, &mut stop_rx).await {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(backoff)).await;
                 continue;
             }
         };
@@ -207,16 +207,21 @@ async fn run_supervisor(
             active_pgid.store(pid as i32, Ordering::SeqCst);
         }
 
+        // Hold stdin open until graceful shutdown or child exit.
+        let child_stdin: Option<ChildStdin> = child.stdin.take();
+
         let Some(stdout) = child.stdout.take() else {
             if let Some(first) = init_tx.take() {
                 let _ = first.send(Err(anyhow::anyhow!("CLI stdout unavailable")));
             }
+            graceful_terminate(&mut child, child_stdin, &active_pgid).await;
             return;
         };
         let Some(stderr) = child.stderr.take() else {
             if let Some(first) = init_tx.take() {
                 let _ = first.send(Err(anyhow::anyhow!("CLI stderr unavailable")));
             }
+            graceful_terminate(&mut child, child_stdin, &active_pgid).await;
             return;
         };
 
@@ -283,9 +288,10 @@ async fn run_supervisor(
             }
         });
 
-        if let Some(first) = init_tx.take() {
-            let ready_res = if let Some(ready_rx) = ready_rx {
-                match tokio::time::timeout(READY_TIMEOUT, ready_rx).await {
+        // Wait for ready marker on BOTH initial launch and restarts.
+        if let Some(ready_rx) = ready_rx {
+            let ready_res = tokio::select! {
+                res = tokio::time::timeout(READY_TIMEOUT, ready_rx) => match res {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(_)) => Err(anyhow::anyhow!(
                         "streaming CLI exited before emitting ready marker"
@@ -293,29 +299,56 @@ async fn run_supervisor(
                     Err(_) => Err(anyhow::anyhow!(
                         "timed out waiting for streaming CLI ready marker on stderr"
                     )),
-                }
-            } else {
-                Ok(())
+                },
+                _ = stop_rx.changed() => Err(anyhow::anyhow!("streaming CLI stopped during startup")),
             };
-            let is_err = ready_res.is_err();
-            let _ = first.send(ready_res);
-            if is_err {
-                kill_pgid(&active_pgid);
-                stdout_task.abort();
-                stderr_task.abort();
-                let _ = child.wait().await;
-                return;
+
+            if let Some(first) = init_tx.take() {
+                let is_err = ready_res.is_err();
+                let _ = first.send(ready_res);
+                if is_err {
+                    graceful_terminate(&mut child, child_stdin, &active_pgid).await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    return;
+                }
+            } else if ready_res.is_err() {
+                // Reconnected instance failed to become ready: terminate and retry with backoff.
+                graceful_terminate(&mut child, child_stdin, &active_pgid).await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                if stopped.load(Ordering::SeqCst) || *stop_rx.borrow() || !spec.restart_on_exit {
+                    let _ = tx.send(StreamEvent::Exited { code: None }).await;
+                    return;
+                }
+                if !wait_backoff(&spec, &tx, &mut attempt, None, &mut stop_rx).await {
+                    return;
+                }
+                continue;
             }
-        } else if let Some(ready_rx) = ready_rx {
-            let _ = tokio::time::timeout(READY_TIMEOUT, ready_rx).await;
+        } else if let Some(first) = init_tx.take() {
+            let _ = first.send(Ok(()));
         }
 
-        let _ = stdout_task.await;
-        stderr_task.abort();
-        let exit_code = child.wait().await.ok().and_then(|s| s.code());
-        active_pgid.store(0, Ordering::SeqCst);
+        // Supervise running child until it exits naturally or stop is requested.
+        let mut stdout_task = stdout_task;
+        let exit_code = tokio::select! {
+            _ = &mut stdout_task => {
+                drop(child_stdin);
+                let _ = stderr_task.await;
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                active_pgid.store(0, Ordering::SeqCst);
+                code
+            }
+            _ = stop_rx.changed() => {
+                graceful_terminate(&mut child, child_stdin, &active_pgid).await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                return;
+            }
+        };
 
-        if stopped.load(Ordering::SeqCst) || tx.is_closed() {
+        if stopped.load(Ordering::SeqCst) || *stop_rx.borrow() || tx.is_closed() {
             break;
         }
 
@@ -327,21 +360,57 @@ async fn run_supervisor(
         if started.elapsed() >= Duration::from_secs(HEALTHY_RESET_SECS) {
             attempt = 0;
         }
-        attempt = attempt.saturating_add(1);
-        let backoff = compute_backoff(spec.restart_backoff_ms, attempt);
-        if tx
-            .send(StreamEvent::Restarting {
-                attempt,
-                backoff_ms: backoff,
-                last_code: exit_code,
-            })
-            .await
-            .is_err()
-        {
+        if !wait_backoff(&spec, &tx, &mut attempt, exit_code, &mut stop_rx).await {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(backoff)).await;
     }
+}
+
+async fn wait_backoff(
+    spec: &StreamSpec,
+    tx: &mpsc::Sender<StreamEvent>,
+    attempt: &mut u32,
+    last_code: Option<i32>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    *attempt = attempt.saturating_add(1);
+    let backoff = compute_backoff(spec.restart_backoff_ms, *attempt);
+    if tx
+        .send(StreamEvent::Restarting {
+            attempt: *attempt,
+            backoff_ms: backoff,
+            last_code,
+        })
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(backoff)) => true,
+        _ = stop_rx.changed() => false,
+    }
+}
+
+/// Gracefully stop child: close stdin (EOF), send SIGTERM, wait up to 2s, then SIGKILL fallback.
+async fn graceful_terminate(
+    child: &mut Child,
+    child_stdin: Option<ChildStdin>,
+    active_pgid: &AtomicI32,
+) {
+    // 1. Close stdin first (triggers graceful exit on CLIs like `lark-cli event consume`).
+    drop(child_stdin);
+    // 2. Send SIGTERM to the process group.
+    signal_pgid(active_pgid, false);
+    // 3. Wait briefly for graceful exit before escalating to SIGKILL.
+    if tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        signal_pgid(active_pgid, true);
+        let _ = child.wait().await;
+    }
+    active_pgid.store(0, Ordering::SeqCst);
 }
 
 fn compute_backoff(base_ms: u64, attempt: u32) -> u64 {
@@ -350,12 +419,17 @@ fn compute_backoff(base_ms: u64, attempt: u32) -> u64 {
     base.saturating_mul(1u64 << shift).min(MAX_BACKOFF_MS)
 }
 
-fn kill_pgid(active_pgid: &AtomicI32) {
-    let pid = active_pgid.swap(0, Ordering::SeqCst);
+fn signal_pgid(active_pgid: &AtomicI32, force_kill: bool) {
+    let pid = active_pgid.load(Ordering::SeqCst);
     if pid > 0 {
         #[cfg(unix)]
         unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+            let sig = if force_kill {
+                libc::SIGKILL
+            } else {
+                libc::SIGTERM
+            };
+            libc::kill(-pid, sig);
         }
     }
 }

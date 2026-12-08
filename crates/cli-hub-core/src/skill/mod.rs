@@ -357,6 +357,28 @@ impl SkillHub {
         Ok(report)
     }
 
+    /// Render the full `SKILL.md` contents of all matching discovered skills into a single
+    /// inline prompt string (useful for read-only / locked-down Agents that do not read symlinks).
+    pub fn render_inline_prompt(&self, filter: &[String]) -> Result<String> {
+        let skills = self.scan()?;
+        let mut sections = Vec::new();
+        for s in skills {
+            if !filter.is_empty() && !filter.iter().any(|pat| matches_pattern(pat, &s.name)) {
+                continue;
+            }
+            let body = std::fs::read_to_string(&s.skill_md)
+                .with_context(|| format!("failed to read {}", s.skill_md.display()))?;
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!(
+                    "<skill name=\"{}\">\n{}\n</skill>",
+                    s.name, trimmed
+                ));
+            }
+        }
+        Ok(sections.join("\n\n"))
+    }
+
     /// Inspect managed symlinks, CLI binaries, and Skill directories for issues.
     pub fn doctor(&self) -> Result<DoctorReport> {
         let skills = self.scan()?;

@@ -162,7 +162,7 @@ impl CliRuntime {
             "action '{cli_id}.{action_name}' is an exec action; call `action()` instead"
         );
         let rendered = render_action_args(action, &params)?;
-        let mut env = cli.env.clone();
+        let mut env = resolve_env_map(&cli.env, &cli.env_from);
         env.extend(action.env.clone());
         let spec = StreamSpec {
             bin: if cli.bin.starts_with('~') {
@@ -304,7 +304,7 @@ impl CliRuntime {
         for key in &cli.remove_env {
             command.env_remove(key);
         }
-        for (k, v) in &cli.env {
+        for (k, v) in resolve_env_map(&cli.env, &cli.env_from) {
             command.env(k, v);
         }
         for (k, v) in extra_env {
@@ -312,6 +312,19 @@ impl CliRuntime {
         }
         Ok(command)
     }
+}
+
+fn resolve_env_map(
+    static_env: &BTreeMap<String, String>,
+    env_from: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = static_env.clone();
+    for (target, host_key) in env_from {
+        if let Ok(val) = std::env::var(host_key) {
+            out.insert(target.clone(), val);
+        }
+    }
+    out
 }
 
 async fn run_command_with_timeout(
@@ -614,6 +627,52 @@ restart_backoff_ms = 50
         assert!(
             matches!(stream.recv().await, Some(StreamEvent::Json(v)) if v == json!({"ping": 1}))
         );
+        stream.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_stdin_open_for_eof_sensitive_consumers() {
+        // Simulates `lark-cli event consume`: exits immediately if stdin is /dev/null (EOF),
+        // otherwise emits ready marker on stderr and flattened NDJSON events until stdin closes.
+        let script = r#"
+import json, select, sys
+print("[event] ready event_key=im.message.receive_v1", file=sys.stderr, flush=True)
+if select.select([sys.stdin], [], [], 0.1)[0]:
+    if sys.stdin.read(1) == "":
+        sys.exit(0)
+print(json.dumps({"chat_id": "oc_1", "message_id": "om_1", "content": "hello"}), flush=True)
+sys.stdin.read()
+"#;
+        let cfg = Arc::new(
+            HubConfig::from_toml_str(&format!(
+                r#"
+[clis.fake_lark]
+bin = "python3"
+
+[clis.fake_lark.actions.listen_im]
+kind = "stream"
+args = ["-c", {script:?}]
+framing = "ndjson"
+ready_stderr_marker = "[event] ready"
+restart_on_exit = false
+"#
+            ))
+            .unwrap(),
+        );
+
+        let rt = CliRuntime::new(cfg);
+        let mut stream = rt
+            .stream("fake_lark", "listen_im", json!({}))
+            .await
+            .unwrap();
+        match stream.recv().await {
+            Some(StreamEvent::Json(ev)) => {
+                assert_eq!(ev["chat_id"], "oc_1");
+                assert_eq!(ev["message_id"], "om_1");
+                assert_eq!(ev["content"], "hello");
+            }
+            other => panic!("expected flattened event, got {other:?}"),
+        }
         stream.stop().await.unwrap();
     }
 }

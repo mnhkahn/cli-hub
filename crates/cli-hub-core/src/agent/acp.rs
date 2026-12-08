@@ -28,6 +28,9 @@ struct AcpRuntime {
     rpc: Arc<Rpc>,
     agent_id: String,
     raw_session_id: String,
+    /// Present when the ACP agent uses standard `configOptions` (e.g. `id = "provider-model"`).
+    /// When `Some(id)`, model switches use `session/set_config_option`; otherwise `session/set_model`.
+    model_config_id: Option<String>,
     available_models: Vec<ModelInfo>,
     active: Mutex<bool>,
 }
@@ -75,6 +78,11 @@ impl AcpBackend {
         }
         for (k, v) in &agent_cfg.env {
             command.env(k, v);
+        }
+        for (target, host_key) in &agent_cfg.env_from {
+            if let Ok(val) = std::env::var(host_key) {
+                command.env(target, val);
+            }
         }
 
         let rpc = Rpc::spawn(&mut command).with_context(|| {
@@ -159,22 +167,21 @@ impl AgentBackend for AcpBackend {
                 .context("Agent session/new response missing sessionId")?
                 .to_owned();
 
-            let available_models = parse_acp_models(&created);
+            let (model_config_id, available_models) = parse_acp_models(&created);
 
             if let Some(model) = opts.model.as_deref().or(agent_cfg.default_model.as_deref()) {
-                rpc.request(
-                    "session/set_model",
-                    json!({ "sessionId": raw_id, "modelId": model }),
-                    CONTROL_TIMEOUT,
-                )
-                .await
-                .with_context(|| format!("Agent '{agent_id}' failed to select model '{model}'"))?;
+                apply_acp_model(&rpc, &raw_id, model_config_id.as_deref(), model)
+                    .await
+                    .with_context(|| {
+                        format!("Agent '{agent_id}' failed to select model '{model}'")
+                    })?;
             }
 
             let runtime = Arc::new(AcpRuntime {
                 rpc,
                 agent_id: agent_id.to_string(),
                 raw_session_id: raw_id.clone(),
+                model_config_id,
                 available_models: available_models.clone(),
                 active: Mutex::new(false),
             });
@@ -217,22 +224,18 @@ impl AgentBackend for AcpBackend {
                     format!("Agent '{agent_id}' failed to resume session '{raw_session_id}'")
                 })?;
 
-            let available_models = parse_acp_models(&loaded);
+            let (model_config_id, available_models) = parse_acp_models(&loaded);
 
             if let Some(model) = opts.model.as_deref().or(agent_cfg.default_model.as_deref()) {
-                let _ = rpc
-                    .request(
-                        "session/set_model",
-                        json!({ "sessionId": raw_session_id, "modelId": model }),
-                        CONTROL_TIMEOUT,
-                    )
-                    .await;
+                let _ =
+                    apply_acp_model(&rpc, raw_session_id, model_config_id.as_deref(), model).await;
             }
 
             let runtime = Arc::new(AcpRuntime {
                 rpc,
                 agent_id: agent_id.to_string(),
                 raw_session_id: raw_session_id.to_string(),
+                model_config_id,
                 available_models: available_models.clone(),
                 active: Mutex::new(false),
             });
@@ -333,18 +336,13 @@ impl AgentBackend for AcpBackend {
                 .get(qualified_session_id)
                 .cloned()
                 .with_context(|| format!("ACP session '{qualified_session_id}' is not active"))?;
-            runtime
-                .rpc
-                .request(
-                    "session/set_model",
-                    json!({
-                        "sessionId": runtime.raw_session_id,
-                        "modelId": model_id,
-                    }),
-                    CONTROL_TIMEOUT,
-                )
-                .await?;
-            Ok(())
+            apply_acp_model(
+                &runtime.rpc,
+                &runtime.raw_session_id,
+                runtime.model_config_id.as_deref(),
+                model_id,
+            )
+            .await
         })
     }
 
@@ -374,8 +372,74 @@ impl AgentBackend for AcpBackend {
     }
 }
 
-fn parse_acp_models(payload: &Value) -> Vec<ModelInfo> {
-    payload["models"]["availableModels"]
+/// Switch model using standard ACP `session/set_config_option` when `model_config_id` is known,
+/// otherwise fall back to the `session/set_model` extension.
+async fn apply_acp_model(
+    rpc: &Rpc,
+    raw_session_id: &str,
+    model_config_id: Option<&str>,
+    model_id: &str,
+) -> Result<()> {
+    if let Some(config_id) = model_config_id {
+        rpc.request(
+            "session/set_config_option",
+            json!({
+                "sessionId": raw_session_id,
+                "configId": config_id,
+                "value": model_id,
+            }),
+            CONTROL_TIMEOUT,
+        )
+        .await?;
+    } else {
+        rpc.request(
+            "session/set_model",
+            json!({
+                "sessionId": raw_session_id,
+                "modelId": model_id,
+            }),
+            CONTROL_TIMEOUT,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Parse available models from either standard ACP `configOptions` (preferred) or
+/// the `models.availableModels` extension.
+fn parse_acp_models(payload: &Value) -> (Option<String>, Vec<ModelInfo>) {
+    if let Some(options) = payload["configOptions"].as_array()
+        && let Some(model_cfg) = options.iter().find(|opt| {
+            opt["category"].as_str() == Some("model")
+                || opt["id"]
+                    .as_str()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains("model"))
+        })
+        && let Some(config_id) = model_cfg["id"].as_str()
+    {
+        let models = model_cfg["options"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item["value"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())?
+                            .to_owned();
+                        let name = item["name"].as_str().unwrap_or(&id).to_owned();
+                        Some(ModelInfo {
+                            id,
+                            name,
+                            raw: item.clone(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return (Some(config_id.to_owned()), models);
+    }
+
+    let models = payload["models"]["availableModels"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -390,7 +454,8 @@ fn parse_acp_models(payload: &Value) -> Vec<ModelInfo> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (None, models)
 }
 
 async fn run_acp_prompt(
@@ -418,7 +483,7 @@ async fn run_acp_prompt(
             "sessionId": runtime.raw_session_id,
             "prompt": blocks,
         }),
-        Duration::from_secs(24 * 3600),
+        req.timeout,
     );
     tokio::pin!(response);
 
@@ -510,4 +575,112 @@ async fn consume_acp_event(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        agent::{AgentHub, PromptRequest, SessionOptions},
+        config::HubConfig,
+    };
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn standard_acp_config_options_and_set_config_option_work() {
+        let tmp = TempDir::new().unwrap();
+        let mock_traex = tmp.path().join("mock-traex-acp.py");
+        std::fs::write(
+            &mock_traex,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+model = "a"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {
+                "sessionId": "traex-s1",
+                "configOptions": [{
+                    "id": "provider-model",
+                    "category": "model",
+                    "currentValue": model,
+                    "options": [
+                        {"value": "a", "name": "Model A"},
+                        {"value": "b", "name": "Model B"}
+                    ]
+                }]
+            }
+        }), flush=True)
+    elif method == "session/set_config_option":
+        assert params["configId"] == "provider-model"
+        model = params["value"]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"selected={model}"}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let toml = format!(
+            r#"
+[hub]
+state_dir = "{state}"
+default_workspace = "{ws}"
+
+[agents.traex]
+name = "Mock Traex ACP"
+protocol = "acp"
+bin = "python3"
+args = ["{script}"]
+default_model = "b"
+"#,
+            state = tmp.path().join("state").display(),
+            ws = tmp.path().display(),
+            script = mock_traex.display(),
+        );
+
+        let hub = AgentHub::new(Arc::new(HubConfig::from_toml_str(&toml).unwrap()));
+        let sid = hub
+            .create_session("traex", SessionOptions::default())
+            .await
+            .unwrap();
+        let models = hub.models(&sid).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "a");
+        assert_eq!(models[1].id, "b");
+
+        let out = hub
+            .prompt_with_progress(&sid, PromptRequest::text("ping"), None)
+            .await
+            .unwrap();
+        assert_eq!(out, "selected=b");
+
+        hub.set_model(&sid, "a").await.unwrap();
+        let out2 = hub
+            .prompt_with_progress(&sid, PromptRequest::text("ping"), None)
+            .await
+            .unwrap();
+        assert_eq!(out2, "selected=a");
+
+        hub.close_session(&sid).await.unwrap();
+    }
 }
